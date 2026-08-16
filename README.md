@@ -61,7 +61,10 @@ uv tool install .        # provides `nagare` on your PATH, no checkout needed
 Search in the box, click a result to queue it. It becomes watchable within a few
 seconds while the rest downloads in the background. Finished videos live in
 `~/Videos/nagare/media` as ordinary mp4 files you can move, copy, or play in
-anything.
+anything. The library is rebuilt from those files on start: rename one and it is
+found again by the id in its name, drop one in and it is adopted, so the files
+themselves are the source of truth rather than a database that can disagree with
+them.
 
 | Env var              | Default             | What                                  |
 | -------------------- | ------------------- | ------------------------------------- |
@@ -71,6 +74,9 @@ anything.
 | `NAGARE_QUALITY`     | `1080`              | `2160`/`1440`/`1080`/`720`/`best`/`audio` |
 | `NAGARE_CONCURRENCY` | `2`                 | Simultaneous downloads                 |
 | `NAGARE_OPEN`        | `1`                 | Open a browser on start; `0` to skip   |
+| `NAGARE_FALLBACK`    | `1`                 | Tunnel out when the network is blocked; `0` to never |
+| `NAGARE_FALLBACK_HOST` | `homehub`         | ssh host to tunnel through             |
+| `NAGARE_ATTEMPTS`    | `6`                 | Tries per download, split across both routes |
 
 ```sh
 NAGARE_QUALITY=720 NAGARE_HOME=/mnt/media/yt uv run nagare
@@ -86,11 +92,24 @@ from the same package and both are needed.
 **`address already in use`** - something else holds 8737. Use
 `NAGARE_PORT=9000 uv run nagare`.
 
-**A download fails or stalls at 0%** - usually a stale yt-dlp against a YouTube
-change. `uv lock --upgrade-package yt-dlp && uv run nagare`.
+**A download fails** - the error says what went wrong, and the row has a retry
+button. A job is only marked done once ffprobe agrees every stream inside the
+file is as long as the video was supposed to be, so a download that dies partway
+now fails loudly instead of leaving a short file that looks complete.
+
+**Everything 403s, or extraction comes back with no formats** - some exits
+(campus wifi, VPN pools, datacentre ranges) are flagged by YouTube. nagare
+retries such a failure through a SOCKS tunnel over ssh to `NAGARE_FALLBACK_HOST`,
+which needs nothing installed but sshd. The queue row shows `via <host>` when the
+bytes came the long way round. `--no-fallback` turns it off.
+
+**A download is slow but working** - the direct route is usually much faster than
+the tunnel, so nagare spends the first half of its attempts there and only
+switches for good once a route shows the ~10 MiB cutoff that means it is capped.
 
 **Video plays but has no sound, or vice versa** - the `best` ladder can hand back
-codecs your browser will not decode. Use the default `1080`, which pins H.264/AAC.
+codecs your browser will not decode. Use the default `1080`, which prefers
+H.264/AAC and never takes a muxed stream while an adaptive pair exists.
 
 **Interrupted jobs do not resume.** A restart discards them and their segments;
 queue the video again.
