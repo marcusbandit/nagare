@@ -216,6 +216,19 @@
             <button class="btn ghost danger hidden" id="w-delete" data-squircle data-radius="12">delete</button>
           </div>
 
+          <!-- How the download is going, while it is going. Hidden once there is
+               nothing left to say about it. -->
+          <div class="watch-progress hidden" id="w-progress" data-squircle data-radius="14" data-edge>
+            <div class="job-line">
+              <span class="stage" id="w-prog-stage"></span>
+              <span class="job-pct" id="w-prog-pct"></span>
+            </div>
+            <div class="track" data-squircle data-radius="5">
+              <div class="fill" id="w-prog-fill"></div>
+            </div>
+            <div class="job-meta dim" id="w-prog-meta"></div>
+          </div>
+
           <div class="desc" id="w-desc" data-squircle data-radius="14" data-edge></div>
           <button class="desc-toggle dim hidden" id="w-desc-more">show more</button>
         </div>

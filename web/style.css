@@ -653,6 +653,55 @@ svg {
 
 .job.is-live { box-shadow: inset 3px 0 0 0 var(--gs-mint); padding-left: 10px; }
 
+/* -------------------------------------------------- download readouts ----- */
+
+/* One readout in three places: the queue drawer, a grid card, the watch page.
+   The hierarchy is colour, opacity and spacing; there is no third font size. */
+
+/* The number you came for, so it is the brightest thing on its line. */
+.job-pct { color: var(--gs-chrome); white-space: nowrap; flex: none; }
+
+/* Size, speed, time left, watchable-so-far. One span each, so the line breaks
+   between them rather than through them, and the gap is the separator. */
+.job-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  min-width: 0;
+  line-height: 1.3;
+}
+.job-meta > span { white-space: nowrap; }
+.job-meta.err { color: var(--gs-red); }
+.job-meta.err > span { white-space: normal; word-break: break-word; }
+
+/* The route the bytes took. Only ever rendered when it was not the direct one,
+   so it states a fact rather than raising an alarm: a secondary metal, dimmed. */
+.via { color: var(--gs-mint); opacity: 0.68; white-space: nowrap; }
+
+/* ---- on a grid card ---- */
+
+.card-progress { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.card-progress .track { height: 6px; }
+.card-progress.is-failed .fill { background: var(--gs-red); }
+
+/* ---- on the watch page ---- */
+
+.watch-progress {
+  background: var(--gs-dark);
+  --sq-border: var(--gs-brushed);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.watch-progress.is-live { --sq-border: var(--gs-mint); }
+.watch-progress.is-failed { --sq-border: var(--gs-red); }
+.watch-progress.is-failed .fill { background: var(--gs-red); }
+
+/* Something needs attention rather than something is happening. */
+.pip.bad { background: var(--gs-red); }
+
 /* ================================================================= hero =====
    Before you have searched anything, the search IS the page. The top bar's own
    search would be a second, competing target, so it steps aside. */

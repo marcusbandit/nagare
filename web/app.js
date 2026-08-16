@@ -50,6 +50,80 @@ function ymd(s) {
   return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
 }
 
+/** Bytes per second. An unknown rate says nothing at all rather than "0B/s". */
+function rate(bps) {
+  return bps > 0 && isFinite(bps) ? `${bytes(bps)}/s` : "";
+}
+
+/** Time left. formatTime(0) is "0:00", which reads as "finished" rather than
+    "no idea", so an unknown eta is left out entirely. */
+function remaining(seconds) {
+  return seconds > 0 && isFinite(seconds) ? `${formatTime(seconds)} left` : "";
+}
+
+/** Everything a job knows about its own progress, each part blank when the
+    server does not know it yet: totals arrive with the first fragment, a live
+    remux never learns them at all, and speed/eta need a sample or two. */
+function progressOf(job) {
+  const got = job.downloaded_bytes || job.fetched_bytes || 0;
+  const total = job.total_bytes || 0;
+  const raw = total > 0 ? got / total : job.progress || 0;
+  // The server holds short of a full bar until it has checked the result, and
+  // "100%, still going" is exactly the lie that makes a bar untrustworthy.
+  const fraction = Math.max(0, job.state === "done" ? 1 : Math.min(raw, 0.99));
+  const measured = job.state === "done" || total > 0 || (job.progress || 0) > 0;
+  return {
+    fraction,
+    pct: measured ? `${Math.round(fraction * 100)}%` : "",
+    size: total > 0 ? `${bytes(got)} / ${bytes(total)}` : got > 0 ? bytes(got) : "",
+    speed: rate(job.speed_bps),
+    eta: remaining(job.eta_seconds),
+  };
+}
+
+/** The stage word, without the percentage the server folds into it ("fetching
+    42%"). We render that number ourselves, so saying it twice is just noise. */
+function stageOf(job) {
+  return (job.stage || job.state || "").replace(/\s+\d+(\.\d+)?%$/, "");
+}
+
+function span(text, cls = "", title = "") {
+  const el = document.createElement("span");
+  if (cls) el.className = cls;
+  el.textContent = text;
+  if (title) el.title = title;
+  return el;
+}
+
+/** The bytes came the long way round. Worth knowing, not worth a banner. The
+    route is whatever host the server fell back to, so name it rather than
+    assuming it is always homehub. */
+function viaTag(job) {
+  const route = job.via && job.via !== "direct" ? job.via : "";
+  if (!route) return null;
+  return span(`via ${route}`, "via", `routed through ${route}, the direct fetch did not work`);
+}
+
+/** The dim line of numbers under a bar: how much, how fast, how much longer, and
+    how much of it is already watchable. Each part is its own span so the line
+    wraps between them, and anything unknown simply is not there. */
+function progressMeta(job) {
+  const p = progressOf(job);
+  const nodes = [p.size, p.speed, p.eta].filter(Boolean).map((t) => span(t));
+  if (job.watchable && job.duration) {
+    nodes.push(
+      span(
+        `${formatTime(p.fraction * job.duration)} / ${formatTime(job.duration)}`,
+        "",
+        "how much of the video is watchable so far",
+      ),
+    );
+  }
+  const via = viaTag(job);
+  if (via) nodes.push(via);
+  return nodes;
+}
+
 function button(label, cls, onClick, { radius = 12, title } = {}) {
   const b = document.createElement("button");
   b.className = `btn ${cls}`;
@@ -76,12 +150,20 @@ const jobToVideo = (j) => ({
 // ------------------------------------------------------- smoothed progress bars
 
 const bars = new Map();
+// Rows are rebuilt from scratch on every event, so a fresh fill element would
+// start at its target and the smoothing would never be seen. Remember where each
+// job's bar had got to and let the new element carry on from there.
+const barMemory = new Map();
 const SPEED = 9;
 
-function setBar(el, target) {
+function setBar(el, target, key = "") {
   const entry = bars.get(el);
-  if (entry) entry.target = target;
-  else bars.set(el, { target, current: target });
+  if (entry) {
+    entry.target = target;
+    return;
+  }
+  const from = key && barMemory.has(key) ? barMemory.get(key) : target;
+  bars.set(el, { target, current: from, key });
 }
 
 let lastFrame = performance.now();
@@ -96,6 +178,7 @@ function tick(now) {
     }
     entry.current += (entry.target - entry.current) * factor;
     if (Math.abs(entry.target - entry.current) < 0.0005) entry.current = entry.target;
+    if (entry.key) barMemory.set(entry.key, entry.current);
     el.style.width = `${(entry.current * 100).toFixed(2)}%`;
   }
   requestAnimationFrame(tick);
@@ -110,7 +193,7 @@ function show(view) {
   $("#view-watch").classList.toggle("hidden", view !== "watch");
   if (view !== "watch" && player) {
     cancelAutoNext();
-    player.unload();
+    unloadPlayer();
   }
   window.scrollTo({ top: 0 });
   squircleAll();
@@ -443,9 +526,40 @@ async function showFeed() {
 
 // ---------------------------------------------------------------------- cards
 
+/** The bar plus its numbers, for a card. Same readout as the queue drawer, in a
+    narrower space: a failure shows why instead of pretending to still be going. */
+function downloadStrip(job) {
+  const failed = job.state === "failed";
+  const wrap = document.createElement("div");
+  wrap.className = `card-progress${failed ? " is-failed" : ""}`;
+
+  const track = document.createElement("div");
+  track.className = "track";
+  track.dataset.squircle = "";
+  track.dataset.radius = "5";
+  const fill = document.createElement("div");
+  fill.className = "fill";
+  track.append(fill);
+
+  const meta = document.createElement("div");
+  meta.className = `job-meta${failed ? " err" : " dim"}`;
+  if (failed) {
+    meta.append(span(job.error || "download failed"));
+    const via = viaTag(job);
+    if (via) meta.append(via);
+  } else {
+    meta.append(span(stageOf(job)), ...progressMeta(job));
+  }
+
+  wrap.append(track, meta);
+  setBar(fill, progressOf(job).fraction, job.id);
+  return wrap;
+}
+
 function cardFor(video, { library = false } = {}) {
   const job = state.jobs.get(video.id);
   const done = job && job.state === "done";
+  const failed = job && job.state === "failed";
   const active = job && !["done", "failed", "cancelled"].includes(job.state);
   const ws = store.watchState(video.id, video.duration);
 
@@ -528,20 +642,28 @@ function cardFor(video, { library = false } = {}) {
       }),
     );
   } else if (active) {
-    const label = job.watchable ? "downloading" : job.stage || job.state;
-    const b = button(label, "ghost", null, { title: label });
+    // The percentage goes on the button because that is where the eye already
+    // is; the stage word and the rest of the numbers sit on the strip above.
+    const stageText = stageOf(job);
+    const p = progressOf(job);
+    const b = button(p.pct || stageText, "ghost", null, {
+      title: [stageText, p.pct, p.eta].filter(Boolean).join(" · "),
+    });
     b.disabled = true;
     actions.append(b);
   } else {
     actions.append(
-      button("get", "ghost", (e) => {
+      // Still a ghost: one primary per card, and "watch" already has it.
+      button(failed ? "retry" : "get", "ghost", (e) => {
         e.stopPropagation();
         enqueue([video]);
       }),
     );
   }
 
-  body.append(title, sub, actions);
+  body.append(title, sub);
+  if (active || failed) body.append(downloadStrip(job));
+  body.append(actions);
   el.append(thumb, body);
   return el;
 }
@@ -589,7 +711,7 @@ async function deleteDownload(job) {
     danger: true,
   });
   if (!ok) return false;
-  if (state.watching && state.watching.id === job.id) player.unload();
+  if (state.watching && state.watching.id === job.id) unloadPlayer();
   await fetch(`/api/jobs/${job.id}`, { method: "DELETE" });
   toast("deleted", { kind: "ok" });
   return true;
@@ -629,7 +751,7 @@ async function offerDeleteOnFinish(job) {
   if (!ok) return false;
   await fetch(`/api/jobs/${job.id}`, { method: "DELETE" });
   toast(`freed ${bytes(job.fetched_bytes)}`, { kind: "ok" });
-  player.unload();
+  unloadPlayer();
   show("browse");
   return true;
 }
@@ -722,38 +844,113 @@ function renderUpNext() {
   );
 }
 
+/** What the player was last *asked* for. `video.currentSrc` lags the request (the
+    element resolves its source asynchronously, and an hls stream shows up as a
+    blob url), so an event arriving in that gap would otherwise load it twice. */
+const attached = { videoId: "", src: "" };
+
+function detach() {
+  attached.videoId = "";
+  attached.src = "";
+}
+
+/** Stop playback and forget what was attached, so nothing tries to resume it. */
+function unloadPlayer() {
+  detach();
+  player?.unload();
+}
+
+/** The best thing a job can offer right now. A finished local file always beats
+    the live stream: it seeks, it knows its own length, and it does not stop when
+    the download does. "Nothing yet" is a real answer. */
+function bestSource(job) {
+  if (!job) return null;
+  if (job.state === "done" && job.media) return { src: job.media, live: false };
+  if (job.watchable && job.hls) return { src: job.hls, live: true };
+  return null;
+}
+
+function attachSource(video, job, source, resumeAt) {
+  attached.videoId = video.id;
+  attached.src = source.src;
+  return player.load({
+    src: source.src,
+    live: source.live,
+    videoId: video.id,
+    duration: video.duration || job.duration || 0,
+    poster: job.poster || video.thumbnail,
+    resumeAt,
+  });
+}
+
+// The video playBest is still working out a source for. An event landing while
+// it waits on the server would otherwise load the same thing a second time.
+let opening = "";
+
 async function playBest(video) {
-  const job = state.jobs.get(video.id);
   const ws = store.watchState(video.id, video.duration);
   const resumeAt = ws.state === "partial" ? ws.resumeAt : 0;
 
-  if (job && job.state === "done" && job.media) {
-    await player.load({
-      src: job.media,
-      live: false,
-      videoId: video.id,
-      duration: video.duration,
-      poster: job.poster || video.thumbnail,
-      resumeAt,
-    });
-    return;
+  opening = video.id;
+  try {
+    let job = state.jobs.get(video.id);
+    let source = bestSource(job);
+
+    // Not knowing about a job is not the same as there being nothing to play:
+    // the server answers a download request for something already in the library
+    // with the finished job, and the hello frame that would have told us may
+    // still be in flight. Use what it hands back rather than throwing it away.
+    if (!source && !job) {
+      await enqueue([video]);
+      job = state.jobs.get(video.id) || null;
+      source = bestSource(job);
+    }
+
+    if (source) {
+      await attachSource(video, job, source, resumeAt);
+      return;
+    }
+
+    // Genuinely nothing playable yet: hold the poster until the stream opens.
+    unloadPlayer();
+    player.video.poster = video.thumbnail || "";
+    player.knownDuration = video.duration || 0;
+    player.videoId = video.id;
+  } finally {
+    if (opening === video.id) opening = "";
   }
-  if (job && job.watchable && job.hls) {
-    await player.load({
-      src: job.hls,
-      live: true,
-      videoId: video.id,
-      duration: video.duration || job.duration,
-      poster: job.poster || video.thumbnail,
-      resumeAt,
-    });
-    return;
+}
+
+/** The watch page's own copy of the queue row. It is the one place you are
+    actually looking while a download runs, so it carries the whole readout and
+    disappears the moment there is nothing left to say. */
+function paintWatchProgress(job) {
+  const host = $("#w-progress");
+  const worth = job && !["done", "cancelled"].includes(job.state);
+  host.classList.toggle("hidden", !worth);
+  if (!worth) return;
+
+  const p = progressOf(job);
+  const failed = job.state === "failed";
+  host.classList.toggle("is-failed", failed);
+  host.classList.toggle("is-live", !!job.watchable && !failed);
+
+  const stage = $("#w-prog-stage");
+  stage.className = `stage${job.watchable && !failed ? " live" : ""}${failed ? " err" : ""}`;
+  stage.textContent = failed ? "failed" : stageOf(job);
+  stage.title = stage.textContent;
+  $("#w-prog-pct").textContent = failed ? "" : p.pct;
+
+  const meta = $("#w-prog-meta");
+  meta.className = `job-meta${failed ? " err" : " dim"}`;
+  if (failed) {
+    const via = viaTag(job);
+    meta.replaceChildren(...[span(job.error || "no reason given"), via].filter(Boolean));
+  } else {
+    meta.replaceChildren(...progressMeta(job));
   }
-  if (!job) await enqueue([video]);
-  player.unload();
-  player.video.poster = video.thumbnail || "";
-  player.knownDuration = video.duration || 0;
-  player.videoId = video.id;
+
+  setBar($("#w-prog-fill"), p.fraction, job.id);
 }
 
 function paintWatchActions() {
@@ -762,6 +959,7 @@ function paintWatchActions() {
   const job = state.jobs.get(v.id);
   const get = $("#w-get");
   const mpv = $("#w-mpv");
+  paintWatchProgress(job);
   mpv.classList.toggle("hidden", !state.hasMpv || !job || (!job.watchable && job.state !== "done"));
   mpv.onclick = () => fetch(`/api/jobs/${v.id}/mpv`, { method: "POST" });
 
@@ -806,7 +1004,7 @@ function paintWatchActions() {
     del.textContent = `delete ${bytes(job.fetched_bytes)}`;
     del.onclick = async () => {
       if (await deleteDownload(job)) {
-        player.unload();
+        unloadPlayer();
         show("browse");
       }
     };
@@ -823,14 +1021,25 @@ function paintWatchActions() {
     toast("added to queue", { kind: "ok" });
   };
 
+  // The pill sits on the picture itself, so it is the readout you see without
+  // looking away from what you are watching.
+  const pct = job && !["done", "failed", "cancelled"].includes(job.state) ? progressOf(job).pct : "";
+  $("#live-pill").textContent = pct ? `downloading ${pct}` : "downloading";
+
   if (job && job.state === "done") {
     get.textContent = "in library";
     get.disabled = true;
     get.onclick = null;
-  } else if (job && !["failed", "cancelled"].includes(job.state)) {
-    const pct = Math.round((job.progress || 0) * 100);
-    get.textContent = job.watchable ? `downloading ${pct}%` : job.stage || job.state;
+  } else if (job && job.state === "failed") {
+    get.textContent = "retry";
+    get.disabled = false;
+    get.onclick = () => retryJob(job);
+  } else if (job && job.state !== "cancelled") {
+    get.textContent = [job.watchable ? "downloading" : stageOf(job), pct]
+      .filter(Boolean)
+      .join(" ");
     get.disabled = true;
+    get.onclick = null;
   } else {
     get.textContent = "download";
     get.disabled = false;
@@ -1015,29 +1224,39 @@ function jobRow(job) {
   fill.className = "fill";
   track.append(fill);
 
+  const p = progressOf(job);
+  const failed = job.state === "failed";
+
   const line = document.createElement("div");
   line.className = "job-line";
   const stage = document.createElement("span");
-  stage.className = `stage${job.watchable ? " live" : ""}${job.state === "failed" ? " err" : ""}`;
+  stage.className = `stage${job.watchable && !failed ? " live" : ""}${failed ? " err" : ""}`;
   const right = document.createElement("span");
-  right.className = "dim";
+  right.className = "job-pct";
 
-  if (job.state === "failed") {
-    stage.textContent = job.error || "failed";
+  // Line one is the state and how far along. Line two is the numbers behind it,
+  // each one dropped when the server does not know it.
+  const meta = document.createElement("div");
+  meta.className = `job-meta${failed ? " err" : " dim"}`;
+
+  if (failed) {
+    stage.textContent = "failed";
+    meta.append(span(job.error || "no reason given"));
+    const via = viaTag(job);
+    if (via) meta.append(via);
   } else if (job.state === "done") {
     stage.textContent = "done";
     right.textContent = bytes(job.fetched_bytes);
+    const via = viaTag(job);
+    if (via) meta.append(via);
   } else if (job.state === "queued") {
-    stage.textContent = job.stage || "queued";
+    stage.textContent = stageOf(job) || "queued";
   } else {
-    stage.textContent = job.stage || job.state;
-    right.textContent = [
-      job.duration ? `${formatTime(job.progress * job.duration)} / ${formatTime(job.duration)}` : "",
-      bytes(job.fetched_bytes),
-    ]
-      .filter(Boolean)
-      .join(" · ");
+    stage.textContent = stageOf(job);
+    right.textContent = p.pct;
+    meta.append(...progressMeta(job));
   }
+  stage.title = stage.textContent;
   line.append(stage, right);
 
   const actions = document.createElement("div");
@@ -1053,6 +1272,7 @@ function jobRow(job) {
   if (state.hasMpv && (job.watchable || job.state === "done")) {
     actions.append(button("mpv", "ghost", () => fetch(`/api/jobs/${job.id}/mpv`, { method: "POST" })));
   }
+  if (failed) actions.append(button("retry", "primary", () => retryJob(job)));
   if (!["done", "failed", "cancelled"].includes(job.state)) {
     actions.append(
       button("stop", "ghost danger", async () => {
@@ -1072,8 +1292,9 @@ function jobRow(job) {
   }
 
   el.append(title, track, line);
+  if (meta.childElementCount) el.append(meta);
   if (actions.children.length) el.append(actions);
-  setBar(fill, job.state === "done" ? 1 : job.progress || 0);
+  setBar(fill, p.fraction, job.id);
   return el;
 }
 
@@ -1115,9 +1336,22 @@ function render() {
   active.sort((a, b) => b.created - a.created);
   $("#queue-list").replaceChildren(...active.map(jobRow));
   $("#queue-empty").classList.toggle("hidden", active.length > 0);
-  const running = active.filter((j) => !["failed", "cancelled"].includes(j.state)).length;
-  $("#queue-count").textContent = running ? `${running} active` : "";
-  $("#queue-pip").classList.toggle("hidden", running === 0);
+  const running = active.filter((j) => !["failed", "cancelled"].includes(j.state));
+  const failed = active.filter((j) => j.state === "failed").length;
+  const throughput = running.reduce((n, j) => n + (j.speed_bps || 0), 0);
+  $("#queue-count").textContent = [
+    running.length ? `${running.length} active` : "",
+    rate(throughput),
+    failed ? `${failed} failed` : "",
+  ]
+    .filter(Boolean)
+    .join("  ·  ");
+  const pip = $("#queue-pip");
+  pip.classList.toggle("hidden", running.length === 0 && failed === 0);
+  pip.classList.toggle("bad", failed > 0);
+
+  // A bar's remembered position is only useful while its job exists.
+  for (const id of barMemory.keys()) if (!state.jobs.has(id)) barMemory.delete(id);
 
   squircleAll();
 }
@@ -1141,6 +1375,9 @@ function paintLibraryBar() {
 
 // ----------------------------------------------------------------- networking
 
+/** @returns the jobs the server answered with, which for something already in
+    the library is the existing finished job. Callers that want to play it need
+    that answer, so never throw it away. */
 async function enqueue(videos) {
   const res = await fetch("/api/download", {
     method: "POST",
@@ -1149,11 +1386,29 @@ async function enqueue(videos) {
   });
   if (!res.ok) {
     toast(`could not queue: ${(await res.json()).detail || res.status}`, { kind: "err" });
-    return;
+    return [];
   }
   const data = await res.json();
-  for (const job of data.jobs) state.jobs.set(job.id, job);
+  const jobs = data.jobs || [];
+  for (const job of jobs) state.jobs.set(job.id, job);
   render();
+  return jobs;
+}
+
+/** A failed job still knows what it was trying to fetch, and the server replaces
+    a dead one with a fresh download under the same id. */
+async function retryJob(job) {
+  const jobs = await enqueue([
+    {
+      id: job.id,
+      url: job.url,
+      title: job.title,
+      uploader: job.uploader,
+      duration: job.duration,
+      thumbnail: job.thumbnail || "",
+    },
+  ]);
+  if (jobs.length) toast("retrying", { kind: "ok", timeout: 2500 });
 }
 
 async function runSearch(query, { into = "results" } = {}) {
@@ -1259,7 +1514,15 @@ function connectEvents() {
     } else {
       const previous = state.jobs.get(payload.id);
       state.jobs.set(payload.id, payload);
-      handleWatchingUpdate(previous, payload);
+      // Say it out loud the moment it happens: a dead card you have to go
+      // looking for is how a failure goes unnoticed.
+      if (payload.state === "failed" && previous?.state !== "failed") {
+        toast(`${payload.title || "download"} failed: ${payload.error || "no reason given"}`, {
+          kind: "err",
+          timeout: 9000,
+        });
+      }
+      handleWatchingUpdate(payload);
     }
     render();
   };
@@ -1268,25 +1531,27 @@ function connectEvents() {
   };
 }
 
-function handleWatchingUpdate(previous, job) {
+function handleWatchingUpdate(job) {
   if (!state.watching || state.watching.id !== job.id || !player) return;
-  const playing = !!player.video.currentSrc || !!player.hls;
+  if (opening === job.id) return; // playBest is already on it
 
-  if (job.watchable && job.hls && !playing) {
-    const ws = store.watchState(job.id, job.duration);
-    player.load({
-      src: job.hls,
-      live: true,
-      videoId: job.id,
-      duration: state.watching.duration || job.duration,
-      poster: job.poster,
-      resumeAt: ws.state === "partial" ? ws.resumeAt : 0,
-    });
+  // bestSource() prefers the finished file, so this is also what promotes a
+  // stream to the local copy the moment the download lands. Do not trust the
+  // server to have blanked `hls` for us.
+  const source = bestSource(job);
+  if (!source) return;
+  if (attached.videoId === job.id && attached.src === source.src) return;
+
+  const playing = !!attached.src || !!player.video.currentSrc || !!player.hls;
+  if (playing) {
+    // Mid-video. Swap under the playhead rather than starting the thing again.
+    attached.videoId = job.id;
+    attached.src = source.src;
+    player.swapSource(source.src, { live: source.live });
     return;
   }
-  if (job.state === "done" && job.media && previous && previous.state !== "done" && playing) {
-    player.swapSource(job.media, { live: false });
-  }
+  const ws = store.watchState(job.id, job.duration);
+  attachSource(state.watching, job, source, ws.state === "partial" ? ws.resumeAt : 0);
 }
 
 // ------------------------------------------------------------------- filters
