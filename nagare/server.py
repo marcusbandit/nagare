@@ -17,18 +17,40 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, doctor, extras, subs, ytx
+from . import config, doctor, extras, fallback, subs, ytx
 from .jobs import manager
 
 config.ensure_dirs()
 
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI):
-    manager.load_library()
-    yield
+    await manager.load_library()
+    try:
+        yield
+    finally:
+        # Whatever the exit looks like, do not leave an ssh tunnel behind.
+        await fallback.shutdown()
 
 
 app = FastAPI(title="nagare", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+async def _via_fallback(fn, *args):
+    """Run a ytx call, and run it again through the tunnel if the network is why
+    it failed.
+
+    Extraction breaks on a flagged address just like downloading does, so a
+    search or a watch page can hit the same wall a job does. The retry is only
+    for failures that look like the network: a video that is genuinely gone is
+    gone from everywhere.
+    """
+    try:
+        return await fn(*args)
+    except Exception as exc:  # noqa: BLE001 - the reason decides, not the type
+        if not (fallback.available() and fallback.looks_blocked(str(exc))):
+            raise
+    async with fallback.ytx_proxy():
+        return await fn(*args)
 
 
 # --------------------------------------------------------------------- api
@@ -43,6 +65,7 @@ async def api_config() -> dict:
         "default_quality": config.DEFAULT_QUALITY,
         "has_mpv": bool(config.MPV),
         "root": str(config.ROOT),
+        "fallback": fallback.status(),
     }
 
 
@@ -60,7 +83,7 @@ async def api_search(
     if q.startswith(("http://", "https://", "www.")):
         url = q if q.startswith("http") else f"https://{q}"
         try:
-            resolved = await ytx.resolve(url)
+            resolved = await _via_fallback(ytx.resolve, url)
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(400, str(exc)) from exc
         return JSONResponse({"results": resolved["entries"], "kind": resolved["type"],
@@ -70,11 +93,13 @@ async def api_search(
         if filtered:
             # ytsearch: has no filter syntax, so go through a real results page
             # with the `sp` protobuf instead.
-            results = await ytx.search_filtered(
-                extras.search_url(q, sort, date, duration), min(max(limit, 1), 50)
+            results = await _via_fallback(
+                ytx.search_filtered,
+                extras.search_url(q, sort, date, duration),
+                min(max(limit, 1), 50),
             )
         else:
-            results = await ytx.search(q, min(max(limit, 1), 50))
+            results = await _via_fallback(ytx.search, q, min(max(limit, 1), 50))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, str(exc)) from exc
     return JSONResponse({"results": results, "kind": "search", "title": q})
@@ -137,7 +162,7 @@ async def api_unsubscribe(channel_id: str) -> JSONResponse:
 @app.get("/api/channel/{channel_id}")
 async def api_channel(channel_id: str, limit: int = 30) -> JSONResponse:
     try:
-        data = await ytx.channel(channel_id, min(max(limit, 1), 90))
+        data = await _via_fallback(ytx.channel, channel_id, min(max(limit, 1), 90))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(404, str(exc)) from exc
     return JSONResponse(data)
@@ -192,7 +217,9 @@ async def api_comments(video_id: str, limit: int = 120) -> JSONResponse:
 async def api_video(video_id: str) -> JSONResponse:
     """Full metadata for the watch page (description, counts, related fields)."""
     try:
-        resolved = await ytx.resolve(f"https://www.youtube.com/watch?v={video_id}")
+        resolved = await _via_fallback(
+            ytx.resolve, f"https://www.youtube.com/watch?v={video_id}"
+        )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(404, str(exc)) from exc
     entries = resolved.get("entries") or []
@@ -203,7 +230,7 @@ async def api_video(video_id: str) -> JSONResponse:
 
 @app.get("/api/video/{video_id}/full")
 async def api_video_full(video_id: str) -> JSONResponse:
-    return JSONResponse(await ytx.video_full(video_id))
+    return JSONResponse(await _via_fallback(ytx.video_full, video_id))
 
 
 @app.get("/api/jobs")
