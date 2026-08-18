@@ -59,6 +59,43 @@ RETRY_BACKOFF_MAX = float(os.environ.get("NAGARE_RETRY_BACKOFF_MAX", "10"))
 # good, as opposed to a request refused at byte zero.
 CAPPED_AFTER_BYTES = int(os.environ.get("NAGARE_CAPPED_AFTER_BYTES", str(1 << 20)))
 
+# Which YouTube player client to extract with, and the JS runtime setup that
+# client needs. Both exist because of one failure, measured 2026-08-18:
+#
+# YouTube now refuses the clients that cannot present a GVS PO Token. Left to
+# its own devices yt-dlp falls back to android_vr, which still hands over a
+# format list, and those urls are then refused: audio-only formats 403 at byte
+# zero, and video formats are served and cut off at the same byte every time
+# (31,039,378 on the video this was found with, and a fresh extraction resumes
+# straight into another 403). Identical from a campus exit and from a
+# residential one, so the fallback tunnel cannot help and six attempts only
+# spend two minutes arriving at the same place.
+#
+# web_embedded is the way out: yt-dlp's PO Token guide lists it, with tv and
+# android_vr, as needing no GVS token, and unlike the other two it needs no
+# cookies either. "default" stays on the end as the ladder's last rung, for the
+# videos web_embedded cannot see (age gated ones, mostly).
+#
+# It does need the n signature challenge solved, which needs a JS runtime (deno
+# or node) *and* yt-dlp's solver script, and that script is an opt-in download.
+# Without it the challenge fails, the formats come back missing, yt-dlp quietly
+# falls back to android_vr, and the 403 is back. So the two settings go
+# together: a player client that needs no token is only reachable if the
+# challenge can be solved.
+PLAYER_CLIENT = os.environ.get("NAGARE_PLAYER_CLIENT", "web_embedded,default")
+REMOTE_COMPONENTS = os.environ.get("NAGARE_REMOTE_COMPONENTS", "ejs:github")
+
+
+def ytdlp_client_args() -> list[str]:
+    """The extractor flags every yt-dlp call in the download path shares."""
+    args: list[str] = []
+    if PLAYER_CLIENT:
+        args += ["--extractor-args", f"youtube:player_client={PLAYER_CLIENT}"]
+    if REMOTE_COMPONENTS:
+        args += ["--remote-components", REMOTE_COMPONENTS]
+    return args
+
+
 # Logging. Always on: the failures worth explaining are the ones that happen
 # once, on somebody else's network, while nobody is watching a terminal, so a
 # debug flag that has to be turned on beforehand is a flag that is always off

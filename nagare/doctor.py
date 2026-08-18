@@ -59,8 +59,32 @@ def missing_tools() -> list[str]:
     return [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
 
 
+def js_runtime() -> str:
+    """A JavaScript runtime yt-dlp can solve YouTube's n challenge with.
+
+    Not fatal, so it is a warning rather than a missing tool: plenty of sites
+    need no challenge solved at all. For YouTube it is close to required
+    though. Without a runtime the challenge fails, the good formats come back
+    missing, yt-dlp falls back to a client YouTube refuses, and every download
+    dies with a 403 that blames the network. See config.PLAYER_CLIENT.
+    """
+    return next((r for r in ("deno", "node", "bun") if shutil.which(r)), "")
+
+
 def check(exit_on_failure: bool = True) -> list[str]:
     """Report missing requirements. Returns the list; exits non-zero if any."""
+    if not js_runtime():
+        print(
+            "nagare: no JavaScript runtime (deno, node or bun) on PATH.\n"
+            "\n"
+            "  YouTube requires a signature challenge to be solved before it will\n"
+            "  serve the good formats, and yt-dlp needs one of these to solve it.\n"
+            "  Without it downloads are likely to fail with HTTP Error 403:\n"
+            "\n"
+            f"      {install_hint('deno')}\n",
+            file=sys.stderr,
+        )
+
     missing = missing_tools()
     if not missing:
         return missing

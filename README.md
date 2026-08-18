@@ -8,8 +8,11 @@ folder of plain mp4 files, and there is no account, no telemetry, and no databas
 
 ## Install
 
-You need two things: **ffmpeg** (does the muxing) and **[uv](https://docs.astral.sh/uv/)**
-(runs the Python side and fetches its own interpreter, so no system Python setup).
+You need three things: **ffmpeg** (does the muxing), **[uv](https://docs.astral.sh/uv/)**
+(runs the Python side and fetches its own interpreter, so no system Python setup),
+and a **JavaScript runtime** (`deno` or `node`), which yt-dlp needs to solve the
+signature challenge YouTube puts in front of its good formats. Without one,
+downloads fail with `HTTP Error 403: Forbidden`; nagare warns at startup.
 
 ```sh
 # 1. ffmpeg
@@ -21,7 +24,10 @@ brew install ffmpeg          # macOS
 # 2. uv
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# 3. nagare
+# 3. a JS runtime
+sudo pacman -S deno          # or: apt/dnf install nodejs, brew install deno
+
+# 4. nagare
 git clone https://github.com/marcusbandit/nagare
 cd nagare
 uv run nagare
@@ -108,13 +114,22 @@ the tunnel, so nagare spends the first half of its attempts there and only
 switches for good once a route shows the ~10 MiB cutoff that means it is capped.
 
 **Every route 403s, including the tunnel** - then the address is not the
-problem and no amount of retrying will help. Read the transcript (see Logs): if
-yt-dlp warns that a client's formats need a GVS PO token, or that a JS challenge
-could not be solved, YouTube is refusing the token-less client rather than your
-network, and the fix is a PO token provider, not another exit. The signature is
-distinctive in the transcript: audio-only formats refused at byte zero while the
-video format is served for tens of megabytes and then cut off at the same byte
-every attempt.
+problem and no amount of retrying will help. The signature is distinctive in the
+transcript (see Logs): audio-only formats refused at byte zero, while the video
+format is served for tens of megabytes and then cut off at the same byte on
+every attempt. That is YouTube refusing a player client that cannot present a
+PO token, and it looks identical from every exit.
+
+nagare's answer is to not use such a client: it extracts as `web_embedded`,
+which needs no PO token and, unlike the other two token-free clients, no
+cookies either. Falling back to `default` covers what `web_embedded` cannot see.
+
+If it comes back, check for `n challenge solving failed` in the transcript
+first. Solving that challenge needs a JS runtime, and if it fails yt-dlp
+silently drops to a client YouTube refuses and the 403 returns wearing a
+network problem's clothes. Install `deno` (or node), and see
+`NAGARE_PLAYER_CLIENT` / `NAGARE_REMOTE_COMPONENTS` to change clients without
+editing code.
 
 **Video plays but has no sound, or vice versa** - the `best` ladder can hand back
 codecs your browser will not decode. Use the default `1080`, which prefers

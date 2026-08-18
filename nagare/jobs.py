@@ -681,7 +681,8 @@ class JobManager:
             # _first_error still only quotes a real ERROR line at the user.
             argv = [
                 sys.executable, "-m", "yt_dlp",
-                "--no-playlist", "--no-part", "--no-cache-dir",
+                "--no-playlist", "--no-part",
+                *config.ytdlp_client_args(),
                 # Not -q: quiet implies no progress, and without progress
                 # there is nothing to report. --newline because a bar that
                 # redraws with \r never finishes a line to read.
@@ -835,7 +836,8 @@ class JobManager:
         # that explanation is the whole reason a format list comes back short.
         argv = [
             sys.executable, "-m", "yt_dlp", "--simulate", "--no-playlist",
-            "--no-cache-dir", *_RETRY_ARGS, *proxy_args, "-f", fmt,
+            *config.ytdlp_client_args(),
+            *_RETRY_ARGS, *proxy_args, "-f", fmt,
             "--print", "%(format_id)s|%(acodec)s|%(duration)s",
             job.url,
         ]
