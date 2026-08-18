@@ -10,6 +10,7 @@ MEDIA = ROOT / "media"    # finished, browser-playable mp4/m4a
 WORK = ROOT / "work"      # per-job live HLS while downloading
 META = ROOT / "meta"      # one json per job, the library index
 THUMBS = ROOT / "thumbs"  # cached poster images
+LOGS = ROOT / "logs"      # the run log, and one transcript per job
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 
@@ -57,6 +58,22 @@ RETRY_BACKOFF_MAX = float(os.environ.get("NAGARE_RETRY_BACKOFF_MAX", "10"))
 # same place next time. That is the one failure worth changing route over for
 # good, as opposed to a request refused at byte zero.
 CAPPED_AFTER_BYTES = int(os.environ.get("NAGARE_CAPPED_AFTER_BYTES", str(1 << 20)))
+
+# Logging. Always on: the failures worth explaining are the ones that happen
+# once, on somebody else's network, while nobody is watching a terminal, so a
+# debug flag that has to be turned on beforehand is a flag that is always off
+# when it is needed. The cost is bounded by rotation, and the transcripts are
+# plain text next to the library where they can be read or deleted by hand.
+LOG_LEVEL = os.environ.get("NAGARE_LOG_LEVEL", "INFO").upper()
+# What the terminal sees. The file gets everything regardless; this only decides
+# how chatty the window nagare was started from is.
+LOG_CONSOLE_LEVEL = os.environ.get("NAGARE_LOG_CONSOLE", "WARNING").upper()
+LOG_MAX_BYTES = int(os.environ.get("NAGARE_LOG_MAX_BYTES", str(8 << 20)))
+LOG_BACKUPS = int(os.environ.get("NAGARE_LOG_BACKUPS", "3"))
+# A transcript is per video and most are boring, so they are kept by count and
+# each is capped: one pathological job must not fill the disk on its own.
+JOB_LOG_KEEP = int(os.environ.get("NAGARE_JOB_LOG_KEEP", "60"))
+JOB_LOG_MAX_BYTES = int(os.environ.get("NAGARE_JOB_LOG_MAX_BYTES", str(2 << 20)))
 
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE = shutil.which("ffprobe") or "ffprobe"
@@ -142,5 +159,5 @@ DEFAULT_QUALITY = os.environ.get("NAGARE_QUALITY", "1080")
 
 
 def ensure_dirs() -> None:
-    for d in (MEDIA, WORK, META, THUMBS):
+    for d in (MEDIA, WORK, META, THUMBS, LOGS, LOGS / "jobs"):
         d.mkdir(parents=True, exist_ok=True)

@@ -7,6 +7,7 @@ import contextlib
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,10 +18,13 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, doctor, extras, fallback, subs, ytx
+from . import config, doctor, extras, fallback, log, subs, ytx
 from .jobs import manager
 
 config.ensure_dirs()
+# Before anything else that could fail: importing this module is enough to start
+# handling requests, so the handlers must not be the thing that sets up logging.
+LOG_FILE = log.setup()
 
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -238,6 +242,24 @@ async def api_jobs() -> JSONResponse:
     return JSONResponse({"jobs": manager.all()})
 
 
+@app.get("/api/jobs/{job_id}/log")
+async def api_job_log(job_id: str) -> Response:
+    """This video's transcript as plain text.
+
+    So that "why did that fail" is answerable from the browser that queued it,
+    without knowing where the library keeps its logs. Plain text on purpose: it
+    is meant to be read, curled and pasted into a bug report.
+    """
+    # The id comes from the url, so it decides a filename and has to be treated
+    # as hostile. Job ids are YouTube ids and nothing else.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", job_id):
+        raise HTTPException(404, "no such job")
+    path = config.LOGS / "jobs" / f"{job_id}.log"
+    if not path.exists():
+        raise HTTPException(404, "no transcript for that job")
+    return Response(path.read_text(errors="replace"), media_type="text/plain; charset=utf-8")
+
+
 @app.post("/api/jobs/{job_id}/cancel")
 async def api_cancel(job_id: str) -> JSONResponse:
     ok = await manager.cancel(job_id)
@@ -428,10 +450,15 @@ def main() -> None:
 
     doctor.check()
     config.ensure_dirs()
+    log.setup()
+    log.environment()
     url = f"http://{config.HOST}:{config.PORT}"
     # flush: stdout is block-buffered when piped (a launcher, a log file), and
-    # this line is the only thing telling you where the server is.
+    # this line is the only thing telling you where the server is. The log path
+    # goes with it because the usual way nagare is started is from a desktop
+    # launcher, where this stdout goes nowhere anybody will ever read.
     print(f"nagare -> {url}   (library: {config.ROOT})", flush=True)
+    print(f"nagare: log {LOG_FILE}", flush=True)
     if os.environ.get("NAGARE_OPEN", "1") == "1":
         _open_browser(url)
     uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="warning")

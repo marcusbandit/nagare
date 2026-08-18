@@ -36,9 +36,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
-from . import config, fallback, ytx
+from . import config, fallback, log, ytx
 
 TERMINAL = {"done", "failed", "cancelled"}
+
+_log = log.get("jobs")
 
 # Structured, newline terminated progress straight from yt-dlp. The parser wants
 # fields, not a rendered bar, and the prefix keeps them apart from yt-dlp's own
@@ -190,6 +192,9 @@ class JobManager:
         # "attempt 2/4 via homehub: " while a job is on a retry, so every stage
         # the pipeline reports carries which try and which route it belongs to.
         self._notes: dict[str, str] = {}
+        # The open transcript for each running job, so the parts of the pipeline
+        # that are handed a process rather than a job can still write to it.
+        self._logs: dict[str, log.JobLog] = {}
 
     # ---------------------------------------------------------------- events
 
@@ -247,6 +252,10 @@ class JobManager:
 
     def _fail(self, job: Job, detail: str) -> None:
         self._notes.pop(job.id, None)  # the attempt count belongs in the error now
+        _log.error("%s failed: %s", job.id, detail)
+        joblog = self._logs.get(job.id)
+        if joblog:
+            joblog.note(f"FAILED: {detail}")
         self._update(job, state="failed", error=detail[:400], stage="failed",
                      watchable=False, speed_bps=0.0, eta_seconds=0)
         self._save(job)
@@ -453,17 +462,30 @@ class JobManager:
     # -------------------------------------------------------------- pipeline
 
     async def _supervise(self, job: Job) -> None:
+        joblog = log.JobLog(
+            job.id, url=job.url, title=job.title, quality=job.quality
+        )
+        self._logs[job.id] = joblog
+        _log.info("queued %s %r (%s)", job.id, job.title, job.quality)
         try:
             self._update(job, stage="waiting for a slot")
             async with self._sem:
                 await self._deliver(job)
         except asyncio.CancelledError:
+            joblog.note("cancelled")
             raise
         except Exception as exc:  # noqa: BLE001 - surface anything to the UI
+            # An unexpected exception used to reach the user as one sentence and
+            # reach nobody else at all, so the traceback goes to the run log.
+            _log.exception("%s died outside the retry loop", job.id)
+            joblog.note(f"unexpected error: {exc!r}")
             self._fail(job, str(exc))
         finally:
             self._tasks.pop(job.id, None)
             self._notes.pop(job.id, None)
+            self._logs.pop(job.id, None)
+            joblog.close(f"{job.state}: {job.error or job.file or job.stage}")
+            log.prune_job_logs()
 
     async def _deliver(self, job: Job) -> None:
         """Keep trying, across both routes, until one attempt yields a whole file.
@@ -483,6 +505,7 @@ class JobManager:
         them, and a failure that is not about the network at all (private,
         removed, geo-blocked) still ends the job on the spot.
         """
+        joblog = self._logs.get(job.id)
         budget = max(config.MAX_ATTEMPTS, 1)
         # Half the budget to the fast route, the rest to the tunnel. With no
         # tunnel to be had, every attempt is a direct one.
@@ -502,6 +525,11 @@ class JobManager:
                 # Cut off twice in the same place with nowhere else to go. Once
                 # could have been an unlucky request mid download; twice is the
                 # cap, and every further attempt would end at the same byte.
+                if joblog:
+                    joblog.note(
+                        f"giving up early: cut off partway {capped_hits} times"
+                        f" and no fallback route is available ({tunnel_down or 'not configured'})"
+                    )
                 break
             route = config.FALLBACK_HOST if use_tunnel else "direct"
             where = f"via {route}" if use_tunnel else "direct"
@@ -511,13 +539,23 @@ class JobManager:
             self._update(job, via=route, error="")
 
             failure = ""
+            started = time.monotonic()
+            _log.info("%s attempt %d/%d %s", job.id, attempt, budget, where)
             try:
                 if use_tunnel:
                     async with fallback.tunnel() as proxy:
+                        if joblog:
+                            joblog.attempt(attempt, budget, route, proxy)
                         await self._attempt(job, proxy=proxy)
                 else:
+                    if joblog:
+                        joblog.attempt(attempt, budget, route)
                     await self._attempt(job)
                 self._notes.pop(job.id, None)
+                _log.info(
+                    "%s done in %.1fs on attempt %d (%s)",
+                    job.id, time.monotonic() - started, attempt, route,
+                )
                 return
             except fallback.TunnelError as exc:
                 tunnel_down = str(exc)
@@ -529,11 +567,31 @@ class JobManager:
                 failure = exc.detail
                 if not exc.retryable:
                     # Nothing about this one will be different next time.
+                    if joblog:
+                        joblog.note(f"not retryable, stopping here: {failure}")
+                    _log.warning("%s failed, not retryable: %s", job.id, failure)
                     self._fail(job, failure)
                     return
                 if not use_tunnel and job.downloaded_bytes >= config.CAPPED_AFTER_BYTES:
                     capped_hits += 1
 
+            # Where an attempt stopped is the fact that distinguishes a refused
+            # request from a served-then-capped one, and it was previously kept
+            # only as a >= comparison against CAPPED_AFTER_BYTES that nothing
+            # ever wrote down. Both numbers go in, because "it stopped at the
+            # same byte every time" is a different diagnosis from "it stopped
+            # somewhere different every time", and neither was answerable
+            # before.
+            if joblog:
+                joblog.note(
+                    f"attempt {attempt} failed after {time.monotonic() - started:.1f}s"
+                    f" at {job.downloaded_bytes} of {job.total_bytes or 'unknown'} bytes"
+                    f": {failure}"
+                )
+            _log.warning(
+                "%s attempt %d/%d %s failed at %d bytes: %s",
+                job.id, attempt, budget, where, job.downloaded_bytes, failure,
+            )
             tries.append((route, failure))
             last = failure
             if attempt < budget:
@@ -565,6 +623,7 @@ class JobManager:
 
     async def _run(self, job: Job, workdir: Path, proxy: str = "") -> None:
         """The pipeline itself: probe, spawn, mux, finalise."""
+        joblog = self._logs.get(job.id)
         self._update(
             job,
             state="running",
@@ -588,6 +647,15 @@ class JobManager:
         format_id, acodec, duration = await self._probe(job, fmt, proxy)
         if duration and not job.duration:
             self._update(job, duration=duration)
+        # Which rung of the ladder YouTube actually handed back. When a 1080p
+        # request quietly becomes a progressive 360p stream, or an adaptive pair
+        # becomes a single muxed one, this line is where it shows.
+        if joblog:
+            joblog.note(
+                f"selector {fmt!r} resolved to format {format_id!r}"
+                f" (acodec {acodec or 'unknown'}, duration {duration or job.duration:.0f}s)"
+            )
+        _log.info("%s selected format %s", job.id, format_id)
 
         # Each selected stream gets its own yt-dlp. That matters for speed: when a
         # single yt-dlp has to merge, it hands the download to ffmpeg, which pulls
@@ -604,18 +672,30 @@ class JobManager:
         read_fds: list[int] = []
         downloaders: list[asyncio.subprocess.Process] = []
         for spec in streams:
+            # Deliberately not --no-warnings. yt-dlp says most of what is wrong
+            # with a download in warnings rather than errors: which client it
+            # fell back to, that a client was skipped for want of a token, that
+            # formats it would have preferred are missing. Suppressing those is
+            # what left "HTTP Error 403: Forbidden" standing alone with no
+            # explanation attached to it. They go to the transcript, and
+            # _first_error still only quotes a real ERROR line at the user.
+            argv = [
+                sys.executable, "-m", "yt_dlp",
+                "--no-playlist", "--no-part", "--no-cache-dir",
+                # Not -q: quiet implies no progress, and without progress
+                # there is nothing to report. --newline because a bar that
+                # redraws with \r never finishes a line to read.
+                "--newline", "--progress-delta", "0.4",
+                "--progress-template", _PROGRESS_TEMPLATE,
+                *_RETRY_ARGS, *proxy_args,
+                "-f", spec, "-o", "-", job.url,
+            ]
+            if joblog:
+                joblog.argv(f"yt-dlp stream {len(downloaders)} ({spec})", argv)
             read_fd, write_fd = os.pipe()
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    sys.executable, "-m", "yt_dlp", "--no-warnings",
-                    "--no-playlist", "--no-part", "--no-cache-dir",
-                    # Not -q: quiet implies no progress, and without progress
-                    # there is nothing to report. --newline because a bar that
-                    # redraws with \r never finishes a line to read.
-                    "--newline", "--progress-delta", "0.4",
-                    "--progress-template", _PROGRESS_TEMPLATE,
-                    *_RETRY_ARGS, *proxy_args,
-                    "-f", spec, "-o", "-", job.url,
+                    *argv,
                     stdout=write_fd,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -652,6 +732,8 @@ class JobManager:
             "index.m3u8",
         ]
 
+        if joblog:
+            joblog.argv(f"ffmpeg (cwd {workdir})", ffmpeg_cmd)
         try:
             ffmpeg = await asyncio.create_subprocess_exec(
                 *ffmpeg_cmd,
@@ -674,7 +756,7 @@ class JobManager:
         try:
             await asyncio.gather(
                 self._pump_ffmpeg_progress(job, ffmpeg, meter),
-                self._drain(ffmpeg.stderr, ff_err),
+                self._drain(ffmpeg.stderr, ff_err, joblog, "ffmpeg"),
                 *[
                     self._pump_ytdlp_stderr(job, proc, yt_err, meter, i)
                     for i, proc in enumerate(downloaders)
@@ -685,6 +767,22 @@ class JobManager:
             ff_rc = await ffmpeg.wait()
         finally:
             self.procs.pop(job.id, None)
+
+        if joblog:
+            # Per stream rather than summed. The job only ever carried the sum,
+            # which cannot tell "the video stream was cut off at 30 MB while the
+            # audio finished" from "both stopped early", and those want
+            # different fixes.
+            for i, (rc, stream) in enumerate(zip(yt_rcs, meter.streams)):
+                joblog.note(
+                    f"stream {i} ({streams[i] if i < len(streams) else '?'}):"
+                    f" yt-dlp {_rc(rc)}, {stream.downloaded} of"
+                    f" {stream.total or 'unknown'} bytes"
+                    f"{', finished' if stream.finished else ''}"
+                )
+            joblog.note(
+                f"ffmpeg {_rc(ff_rc)}, wrote {meter.media_seconds:.0f}s of media"
+            )
 
         if job.state == "cancelled":
             return
@@ -730,19 +828,35 @@ class JobManager:
         back short, so resolving from the same address the media will be fetched
         from is the only way the two agree.
         """
+        joblog = self._logs.get(job.id)
         proxy_args = ["--proxy", proxy] if proxy else []
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "yt_dlp", "--no-warnings", "--simulate", "--no-playlist",
+        # See the note on the downloaders: warnings stay on, because this is the
+        # step where yt-dlp explains which clients it had to skip and why, and
+        # that explanation is the whole reason a format list comes back short.
+        argv = [
+            sys.executable, "-m", "yt_dlp", "--simulate", "--no-playlist",
             "--no-cache-dir", *_RETRY_ARGS, *proxy_args, "-f", fmt,
             "--print", "%(format_id)s|%(acodec)s|%(duration)s",
             job.url,
+        ]
+        if joblog:
+            joblog.argv("yt-dlp probe", argv)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         out, err = await proc.communicate()
+        narration = [ln for ln in err.decode(errors="replace").splitlines() if ln.strip()]
+        if joblog:
+            for line in narration:
+                joblog.out("probe", line.strip())
         if proc.returncode != 0:
-            message = _first_error(err.decode(errors="replace").splitlines())
+            message = _first_error(narration)
             message = message or "yt-dlp could not read that video"
+            if joblog:
+                joblog.note(f"probe failed, yt-dlp {_rc(proc.returncode or 0)}: {message}")
+            _log.warning("%s probe failed: %s", job.id, message)
             raise DownloadFailure(message, retryable=fallback.looks_blocked(message))
         text = out.decode(errors="replace").strip()
         line = text.splitlines()[-1] if text else ""
@@ -796,9 +910,12 @@ class JobManager:
 
         Both, on stderr, because -o - puts the media on stdout and switches all
         logging over. The progress lines are ours (see _PROGRESS_TEMPLATE); the
-        rest is narration, kept only so a failure can be explained.
+        rest is narration, and all of it goes to the transcript. Only a sixty
+        line tail is kept in memory, because that part exists to pick one
+        sentence for the user out of, not to be the record.
         """
         assert proc.stderr is not None
+        joblog = self._logs.get(job.id)
         stream = meter.streams[min(index, len(meter.streams) - 1)]
         while True:
             raw = await proc.stderr.readline()
@@ -815,6 +932,8 @@ class JobManager:
                 self._tick(job, meter)
                 continue
 
+            if joblog:
+                joblog.out(f"yt-dlp {index}", line)
             sink.append(line)
             if len(sink) > 60:
                 del sink[0]
@@ -824,7 +943,16 @@ class JobManager:
                 self._update(job, stage="resolving streams")
 
     @staticmethod
-    async def _drain(stream, sink: list[str]) -> None:
+    async def _drain(
+        stream, sink: list[str], joblog: log.JobLog | None = None, tag: str = ""
+    ) -> None:
+        """Read a stderr to the end, keeping the tail and transcribing all of it.
+
+        The sink is bounded because it only exists to pick a sentence for the
+        user out of. The transcript is not: a line is written the moment it is
+        read, so the sixty-first line back is still on disk when it turns out to
+        be the one that mattered.
+        """
         if stream is None:
             return
         while True:
@@ -833,6 +961,8 @@ class JobManager:
                 break
             text = raw.decode(errors="replace").strip()
             if text:
+                if joblog:
+                    joblog.out(tag, text)
                 sink.append(text)
                 if len(sink) > 60:
                     del sink[0]
@@ -881,6 +1011,13 @@ class JobManager:
 
         self._update(job, stage="checking the file")
         problem = await self._validate(job, built)
+        joblog = self._logs.get(job.id)
+        if joblog:
+            joblog.note(
+                f"assembled {len(segments)} segments into {built.name}"
+                f" ({built.stat().st_size if built.exists() else 0} bytes):"
+                f" {problem or 'measured whole'}"
+            )
         if problem:
             raise DownloadFailure(problem, retryable=True)
 
@@ -917,6 +1054,15 @@ class JobManager:
             # knowing it is broken, so say nothing rather than fail a good file.
             return ""
         tracks, container = probe
+        joblog = self._logs.get(job.id)
+        if joblog:
+            # The measurement itself, not just its verdict. "the video stream is
+            # 36s of 1473s" is the sentence the user gets; the numbers behind it
+            # are what tell you whether the expectation or the file was wrong.
+            joblog.note(
+                f"ffprobe: container {container:.1f}s, expected {job.duration:.1f}s, "
+                + ", ".join(f"{t.kind}/{t.codec} {t.seconds:.1f}s" for t in tracks)
+            )
         if not tracks:
             return "the finished file has no playable streams in it"
 
@@ -1063,10 +1209,21 @@ def _is_progress_noise(line: str) -> bool:
 
 
 def _first_error(lines: list[str]) -> str:
-    """The line yt-dlp meant as the explanation, if it wrote one at all."""
+    """The line yt-dlp meant as the explanation, if it wrote one at all.
+
+    Warnings are skipped rather than quoted. Now that they are no longer
+    suppressed they are the most useful thing in the transcript, and also the
+    most misleading thing to put in front of a user: "these formats may yield
+    HTTP Error 403" contains the word Error, arrives before the real failure,
+    and describes a possibility rather than what happened. The transcript keeps
+    them; this picks what to say out loud.
+    """
     for line in lines:
-        if "ERROR" in line or "Error" in line:
+        if line.lstrip().startswith("ERROR"):
             return line.replace("ERROR:", "").strip()[:300]
+    for line in lines:
+        if "Error" in line and not line.lstrip().upper().startswith("WARNING"):
+            return line.strip()[:300]
     return ""
 
 

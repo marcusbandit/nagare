@@ -28,7 +28,9 @@ import shutil
 import socket
 import time
 
-from . import config, ytx
+from . import config, log, ytx
+
+_log = log.get("fallback")
 
 
 class TunnelError(RuntimeError):
@@ -121,6 +123,10 @@ async def _drain(stream, sink: list[str]) -> None:
             break
         line = raw.decode(errors="replace").strip()
         if line:
+            # ssh only speaks up when something is wrong, so every line it does
+            # write is worth a place in the run log. The sink stays a ten line
+            # tail: that one is for quoting a reason at the user.
+            _log.warning("ssh: %s", line)
             sink.append(line)
             del sink[:-10]
 
@@ -180,13 +186,20 @@ async def _start() -> None:
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
     )
+    _log.info("bringing up the tunnel: ssh -N -D 127.0.0.1:%d %s", port, config.FALLBACK_HOST)
     drain = asyncio.create_task(_drain(proc.stderr, sink))
+    started = time.monotonic()
     try:
         await _wait_until_listening(proc, port, sink)
-    except BaseException:
+    except BaseException as exc:
+        _log.warning("tunnel to %s did not come up: %s", config.FALLBACK_HOST, exc)
         drain.cancel()
         await _stop(proc)
         raise
+    _log.info(
+        "tunnel to %s up on port %d after %.1fs",
+        config.FALLBACK_HOST, port, time.monotonic() - started,
+    )
     _proc, _port, _stderr, _drain_task = proc, port, sink, drain
 
 
@@ -215,6 +228,7 @@ async def _teardown() -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await task
     if proc is not None:
+        _log.info("tearing the tunnel down")
         await _stop(proc)
 
 

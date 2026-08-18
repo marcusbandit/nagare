@@ -107,12 +107,56 @@ bytes came the long way round. `--no-fallback` turns it off.
 the tunnel, so nagare spends the first half of its attempts there and only
 switches for good once a route shows the ~10 MiB cutoff that means it is capped.
 
+**Every route 403s, including the tunnel** - then the address is not the
+problem and no amount of retrying will help. Read the transcript (see Logs): if
+yt-dlp warns that a client's formats need a GVS PO token, or that a JS challenge
+could not be solved, YouTube is refusing the token-less client rather than your
+network, and the fix is a PO token provider, not another exit. The signature is
+distinctive in the transcript: audio-only formats refused at byte zero while the
+video format is served for tens of megabytes and then cut off at the same byte
+every attempt.
+
 **Video plays but has no sound, or vice versa** - the `best` ladder can hand back
 codecs your browser will not decode. Use the default `1080`, which prefers
 H.264/AAC and never takes a muxed stream while an adaptive pair exists.
 
 **Interrupted jobs do not resume.** A restart discards them and their segments;
 queue the video again.
+
+## Logs
+
+The row in the queue tells you a download failed. The logs tell you why.
+
+| Path                            | What                                              |
+| ------------------------------- | ------------------------------------------------- |
+| `~/Videos/nagare/logs/nagare.log` | The run: one line per event, every job interleaved, rotated at 8 MB. |
+| `~/Videos/nagare/logs/jobs/<id>.log` | One video's transcript. |
+
+The transcript is the one to read. It holds the exact argv of every process the
+job started, quoted so it can be pasted into a shell and watched fail by hand,
+and every line those processes wrote on stderr, verbatim, under a header per
+attempt saying which route it went out on. It ends with per stream byte counts
+and the ffprobe measurement, so "the video stream was cut off at 30 MB while the
+audio finished" is distinguishable from "both stopped early". It is written as
+the lines arrive, so `tail -f` works on a job that is still running, and the file
+survives a kill.
+
+From the browser that queued it, the same thing is at `/api/jobs/<id>/log` as
+plain text.
+
+Notably, yt-dlp is **not** run with `--no-warnings`. It says most of what is
+wrong with a download in warnings rather than errors: which client it fell back
+to, that a client was skipped for want of a PO token, that a JS challenge went
+unsolved so formats may be missing. Those explain nearly every 403, and
+suppressing them was how a job came to fail with `HTTP Error 403: Forbidden` and
+nothing attached to it. They go to the transcript; only a real `ERROR:` line is
+ever quoted at the user.
+
+Nothing here is behind a debug flag, because a flag that has to be set
+beforehand is always off when it is needed. `NAGARE_LOG_LEVEL` (default `INFO`),
+`NAGARE_LOG_CONSOLE` (default `WARNING`, what the terminal sees),
+`NAGARE_JOB_LOG_KEEP` (default 60 transcripts) and `NAGARE_LOG_MAX_BYTES` tune
+it; deleting the folder is safe at any time.
 
 ## How watching-while-downloading works
 
@@ -155,6 +199,7 @@ Two details that are easy to get wrong and are handled here:
 | ------------------- | -------------------------------------------------------- |
 | `nagare/config.py`  | Paths, port, quality ladders. All `NAGARE_*` env vars.    |
 | `nagare/doctor.py`  | Startup preflight: required binaries and install hints.   |
+| `nagare/log.py`     | The run log, and one transcript per job.                  |
 | `nagare/ytx.py`     | yt-dlp python API: search, URL/playlist resolve, posters. |
 | `nagare/jobs.py`    | The download pipeline and job state machine.              |
 | `nagare/server.py`  | FastAPI: API, SSE progress, byte-range media serving.     |
